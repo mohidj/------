@@ -1,0 +1,439 @@
+import { useState, useEffect, useMemo, useRef } from "react";
+import * as XLSX from "xlsx";
+import { Play, Square, Trash2, Download, X, Clock } from "lucide-react";
+
+const STORAGE_KEY = "overtime-tracker:state";
+
+const colors = {
+  bg: "#11151C",
+  surface: "#1A2029",
+  surface2: "#222A35",
+  border: "#2B3340",
+  amber: "#E8A33D",
+  amberSoft: "rgba(232,163,61,0.14)",
+  teal: "#4FB8A6",
+  text: "#EDEAE2",
+  muted: "#8C93A1",
+};
+
+const PERSIAN_MONTHS = [
+  "فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+  "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند",
+];
+
+function jParts(date) {
+  const parts = new Intl.DateTimeFormat("en-US-u-ca-persian", {
+    year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(date);
+  const o = {};
+  parts.forEach((p) => { if (p.type !== "literal") o[p.type] = parseInt(p.value, 10); });
+  return { y: o.year, m: o.month, d: o.day };
+}
+const jDateKey = (date) => { const { y, m, d } = jParts(date); return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`; };
+const jMonthKey = (date) => { const { y, m } = jParts(date); return `${y}-${String(m).padStart(2, "0")}`; };
+const jDateLatin = (date) => { const { y, m, d } = jParts(date); return `${y}/${String(m).padStart(2, "0")}/${String(d).padStart(2, "0")}`; };
+const jMonthLabel = (key) => { const [y, m] = key.split("-"); return `${PERSIAN_MONTHS[parseInt(m, 10) - 1]} ${y}`; };
+const weekdayFa = (date) => new Intl.DateTimeFormat("fa-IR", { weekday: "long" }).format(date);
+const fullDateFa = (date) => new Intl.DateTimeFormat("fa-IR", { weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(date);
+const timeFa = (date) => date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+
+const fmtHMS = (sec) => {
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = Math.floor(sec % 60);
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+};
+const fmtHoursDecimal = (sec) => (sec / 3600).toFixed(1);
+
+export default function App() {
+  const [loading, setLoading] = useState(true);
+  const [entries, setEntries] = useState([]);
+  const [activeTimer, setActiveTimer] = useState(null);
+  const [standardHours, setStandardHours] = useState(8);
+  const [taskInput, setTaskInput] = useState("");
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [toast, setToast] = useState(null);
+  const toastTimer = useRef(null);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await window.storage.get(STORAGE_KEY, false);
+        if (res && res.value) {
+          const data = JSON.parse(res.value);
+          setEntries(data.entries || []);
+          setActiveTimer(data.activeTimer || null);
+          setStandardHours(data.standardHours ?? 8);
+        }
+      } catch (e) {
+        // no saved state yet — fresh start
+      } finally {
+        setLoading(false);
+      }
+    })();
+  }, []);
+
+  useEffect(() => {
+    if (!activeTimer) return;
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [activeTimer]);
+
+  const showToast = (msg) => {
+    setToast(msg);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), 2800);
+  };
+
+  const persist = async (next) => {
+    try {
+      const ok = await window.storage.set(STORAGE_KEY, JSON.stringify(next), false);
+      if (!ok) showToast("ذخیره‌سازی انجام نشد");
+    } catch (e) {
+      showToast("ذخیره‌سازی انجام نشد");
+    }
+  };
+
+  const handleStart = () => {
+    if (!taskInput.trim()) return;
+    const t = { taskName: taskInput.trim(), startTs: Date.now() };
+    setActiveTimer(t);
+    setNowTick(Date.now());
+    persist({ entries, activeTimer: t, standardHours });
+  };
+
+  const handleStop = () => {
+    if (!activeTimer) return;
+    const endTs = Date.now();
+    const durationSec = Math.max(1, Math.round((endTs - activeTimer.startTs) / 1000));
+    const newEntry = { id: `${activeTimer.startTs}-${endTs}`, taskName: activeTimer.taskName, startTs: activeTimer.startTs, endTs, durationSec };
+    const nextEntries = [...entries, newEntry];
+    setEntries(nextEntries);
+    setActiveTimer(null);
+    setTaskInput("");
+    persist({ entries: nextEntries, activeTimer: null, standardHours });
+    showToast("جلسه کاری ثبت شد");
+  };
+
+  const handleCancelActive = () => {
+    setActiveTimer(null);
+    setTaskInput("");
+    persist({ entries, activeTimer: null, standardHours });
+  };
+
+  const handleDelete = (id) => {
+    const nextEntries = entries.filter((e) => e.id !== id);
+    setEntries(nextEntries);
+    persist({ entries: nextEntries, activeTimer, standardHours });
+  };
+
+  const handleStandardHoursChange = (val) => {
+    const n = Math.max(1, Math.min(24, parseFloat(val) || 0));
+    setStandardHours(n);
+    persist({ entries, activeTimer, standardHours: n });
+  };
+
+  const dailyMap = useMemo(() => {
+    const map = {};
+    entries.forEach((e) => {
+      const d = new Date(e.startTs);
+      const key = jDateKey(d);
+      if (!map[key]) map[key] = { dateObj: d, totalSec: 0, tasks: new Set(), monthKey: jMonthKey(d) };
+      map[key].totalSec += e.durationSec;
+      map[key].tasks.add(e.taskName);
+    });
+    return map;
+  }, [entries]);
+
+  const sortedDayKeys = useMemo(() => Object.keys(dailyMap).sort().reverse(), [dailyMap]);
+
+  const monthKeys = useMemo(() => {
+    const set = new Set([jMonthKey(new Date()), ...entries.map((e) => jMonthKey(new Date(e.startTs)))]);
+    return Array.from(set).sort().reverse();
+  }, [entries]);
+
+  const [selectedMonth, setSelectedMonth] = useState(jMonthKey(new Date()));
+  useEffect(() => { if (!monthKeys.includes(selectedMonth)) setSelectedMonth(monthKeys[0]); }, [monthKeys]); // eslint-disable-line
+
+  const monthDayKeys = useMemo(
+    () => sortedDayKeys.filter((k) => dailyMap[k].monthKey === selectedMonth),
+    [sortedDayKeys, dailyMap, selectedMonth]
+  );
+
+  const monthTotals = useMemo(() => {
+    let total = 0, overtime = 0;
+    monthDayKeys.forEach((k) => {
+      const day = dailyMap[k];
+      total += day.totalSec;
+      overtime += Math.max(0, day.totalSec - standardHours * 3600);
+    });
+    return { total, overtime };
+  }, [monthDayKeys, dailyMap, standardHours]);
+
+  const todayKey = jDateKey(new Date());
+  const todayEntries = useMemo(
+    () => entries.filter((e) => jDateKey(new Date(e.startTs)) === todayKey).sort((a, b) => b.startTs - a.startTs),
+    [entries, todayKey]
+  );
+
+  const elapsedSec = activeTimer ? Math.floor((nowTick - activeTimer.startTs) / 1000) : 0;
+
+  const handleExport = () => {
+    const daysAsc = [...monthDayKeys].sort();
+    const summaryRows = daysAsc.map((k) => {
+      const day = dailyMap[k];
+      const overtimeSec = Math.max(0, day.totalSec - standardHours * 3600);
+      return {
+        "تاریخ": jDateLatin(day.dateObj),
+        "روز هفته": weekdayFa(day.dateObj),
+        "تسک‌ها": Array.from(day.tasks).join("، "),
+        "مجموع ساعت کار": parseFloat((day.totalSec / 3600).toFixed(2)),
+        "ساعت اضافه‌کاری": parseFloat((overtimeSec / 3600).toFixed(2)),
+      };
+    });
+    summaryRows.push({
+      "تاریخ": "جمع کل",
+      "روز هفته": "",
+      "تسک‌ها": "",
+      "مجموع ساعت کار": parseFloat((monthTotals.total / 3600).toFixed(2)),
+      "ساعت اضافه‌کاری": parseFloat((monthTotals.overtime / 3600).toFixed(2)),
+    });
+
+    const detailRows = entries
+      .filter((e) => jMonthKey(new Date(e.startTs)) === selectedMonth)
+      .sort((a, b) => a.startTs - b.startTs)
+      .map((e) => ({
+        "تاریخ": jDateLatin(new Date(e.startTs)),
+        "نام تسک": e.taskName,
+        "ساعت شروع": timeFa(new Date(e.startTs)),
+        "ساعت پایان": timeFa(new Date(e.endTs)),
+        "مدت (ساعت)": parseFloat((e.durationSec / 3600).toFixed(2)),
+      }));
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), "خلاصه روزانه");
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(detailRows), "جزئیات");
+    XLSX.writeFile(wb, `اضافه‌کاری-${selectedMonth}.xlsx`);
+    showToast("فایل اکسل دانلود شد");
+  };
+
+  if (loading) {
+    return (
+      <div dir="rtl" style={{ background: colors.bg, color: colors.muted, minHeight: 400 }} className="flex items-center justify-center p-10 rounded-2xl font-sans">
+        در حال بارگذاری…
+      </div>
+    );
+  }
+
+  return (
+    <div dir="rtl" style={{ background: colors.bg, color: colors.text, fontFamily: "'Vazirmatn', sans-serif" }} className="min-h-screen w-full p-4 sm:p-6">
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap');
+        .ot-mono { font-family: 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }
+        .ot-glow { text-shadow: 0 0 18px rgba(232,163,61,0.55), 0 0 40px rgba(232,163,61,0.25); }
+        @keyframes ot-pulse { 0%,100% { opacity: 0.35; transform: scale(1); } 50% { opacity: 0.6; transform: scale(1.04); } }
+        .ot-pulse-ring { animation: ot-pulse 2.4s ease-in-out infinite; }
+        .ot-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+        .ot-scroll::-webkit-scrollbar-thumb { background: ${colors.border}; border-radius: 4px; }
+        select.ot-select { -webkit-appearance: none; appearance: none; }
+      `}</style>
+
+      <div className="max-w-5xl mx-auto">
+        <div className="flex items-center justify-between mb-6">
+          <div>
+            <h1 className="text-xl sm:text-2xl font-bold" style={{ color: colors.text }}>ردیاب ساعت کار و اضافه‌کاری</h1>
+            <p className="text-sm mt-1" style={{ color: colors.muted }}>{fullDateFa(new Date())}</p>
+          </div>
+          <Clock size={28} color={colors.amber} />
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-5 gap-5">
+          {/* Timer column */}
+          <div className="md:col-span-2 flex flex-col gap-5">
+            <div style={{ background: colors.surface, border: `1px solid ${colors.border}` }} className="rounded-2xl p-6 flex flex-col items-center text-center relative overflow-hidden">
+              {activeTimer && (
+                <div
+                  className="ot-pulse-ring absolute rounded-full"
+                  style={{ width: 220, height: 220, background: colors.amberSoft, top: -40, filter: "blur(10px)" }}
+                />
+              )}
+              <div className="relative z-10 w-full">
+                <div
+                  className={`ot-mono text-4xl sm:text-5xl font-bold mb-3 ${activeTimer ? "ot-glow" : ""}`}
+                  style={{ color: activeTimer ? colors.amber : colors.muted, letterSpacing: "0.03em" }}
+                >
+                  {fmtHMS(activeTimer ? elapsedSec : 0)}
+                </div>
+
+                {activeTimer ? (
+                  <div className="mb-4">
+                    <p className="text-xs" style={{ color: colors.muted }}>در حال کار روی</p>
+                    <p className="text-lg font-semibold mt-1" style={{ color: colors.text }}>{activeTimer.taskName}</p>
+                  </div>
+                ) : (
+                  <input
+                    type="text"
+                    value={taskInput}
+                    onChange={(e) => setTaskInput(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === "Enter") handleStart(); }}
+                    placeholder="اسم تسکی که روش کار می‌کنی…"
+                    style={{ background: colors.surface2, border: `1px solid ${colors.border}`, color: colors.text }}
+                    className="w-full rounded-xl px-4 py-3 mb-4 text-sm text-center outline-none placeholder-opacity-60"
+                  />
+                )}
+
+                <div className="flex items-center justify-center gap-2">
+                  {activeTimer ? (
+                    <>
+                      <button
+                        onClick={handleStop}
+                        style={{ background: colors.amber, color: "#1A1303" }}
+                        className="flex items-center gap-2 px-6 py-3 rounded-xl font-bold text-sm hover:opacity-90 transition"
+                      >
+                        <Square size={16} fill="#1A1303" /> پایان کار
+                      </button>
+                      <button
+                        onClick={handleCancelActive}
+                        style={{ color: colors.muted, border: `1px solid ${colors.border}` }}
+                        className="flex items-center gap-1 px-3 py-3 rounded-xl text-xs hover:opacity-80 transition"
+                      >
+                        <X size={14} /> لغو
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      onClick={handleStart}
+                      disabled={!taskInput.trim()}
+                      style={{ background: taskInput.trim() ? colors.teal : colors.surface2, color: taskInput.trim() ? "#0A1F1B" : colors.muted }}
+                      className="flex items-center gap-2 px-8 py-3 rounded-xl font-bold text-sm transition disabled:cursor-not-allowed"
+                    >
+                      <Play size={16} fill={taskInput.trim() ? "#0A1F1B" : colors.muted} /> شروع
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* settings */}
+            <div style={{ background: colors.surface, border: `1px solid ${colors.border}` }} className="rounded-2xl p-4 flex items-center justify-between">
+              <span className="text-sm" style={{ color: colors.muted }}>ساعت استاندارد روزانه</span>
+              <input
+                type="number" min="1" max="24" step="0.5" value={standardHours}
+                onChange={(e) => handleStandardHoursChange(e.target.value)}
+                style={{ background: colors.surface2, border: `1px solid ${colors.border}`, color: colors.text }}
+                className="w-20 rounded-lg px-2 py-1 text-center text-sm outline-none"
+              />
+            </div>
+
+            {/* today list */}
+            <div style={{ background: colors.surface, border: `1px solid ${colors.border}` }} className="rounded-2xl p-4 flex-1">
+              <h2 className="text-sm font-semibold mb-3" style={{ color: colors.text }}>جلسه‌های امروز</h2>
+              {todayEntries.length === 0 ? (
+                <p className="text-xs" style={{ color: colors.muted }}>هنوز جلسه‌ای امروز ثبت نشده.</p>
+              ) : (
+                <div className="flex flex-col gap-2 max-h-64 overflow-y-auto ot-scroll pl-1">
+                  {todayEntries.map((e) => (
+                    <div key={e.id} style={{ background: colors.surface2 }} className="flex items-center justify-between rounded-lg px-3 py-2">
+                      <div>
+                        <p className="text-sm font-medium" style={{ color: colors.text }}>{e.taskName}</p>
+                        <p className="text-xs ot-mono" style={{ color: colors.muted }}>
+                          {timeFa(new Date(e.startTs))} – {timeFa(new Date(e.endTs))}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <span className="ot-mono text-sm font-semibold" style={{ color: colors.teal }}>{fmtHMS(e.durationSec)}</span>
+                        <button onClick={() => handleDelete(e.id)} style={{ color: colors.muted }} className="hover:text-red-400 transition">
+                          <Trash2 size={15} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Monthly overview */}
+          <div className="md:col-span-3 flex flex-col gap-5">
+            <div style={{ background: colors.surface, border: `1px solid ${colors.border}` }} className="rounded-2xl p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                <select
+                  value={selectedMonth}
+                  onChange={(e) => setSelectedMonth(e.target.value)}
+                  style={{ background: colors.surface2, border: `1px solid ${colors.border}`, color: colors.text }}
+                  className="ot-select rounded-lg px-3 py-2 text-sm outline-none"
+                >
+                  {monthKeys.map((k) => (
+                    <option key={k} value={k}>{jMonthLabel(k)}</option>
+                  ))}
+                </select>
+                <button
+                  onClick={handleExport}
+                  disabled={monthDayKeys.length === 0}
+                  style={{ background: monthDayKeys.length ? colors.amber : colors.surface2, color: monthDayKeys.length ? "#1A1303" : colors.muted }}
+                  className="flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold disabled:cursor-not-allowed transition hover:opacity-90"
+                >
+                  <Download size={15} /> خروجی اکسل
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 mb-4">
+                <div style={{ background: colors.surface2 }} className="rounded-xl p-3 text-center">
+                  <p className="text-xs mb-1" style={{ color: colors.muted }}>مجموع ساعت کار این ماه</p>
+                  <p className="ot-mono text-xl font-bold" style={{ color: colors.text }}>{fmtHoursDecimal(monthTotals.total)} ساعت</p>
+                </div>
+                <div style={{ background: colors.surface2 }} className="rounded-xl p-3 text-center">
+                  <p className="text-xs mb-1" style={{ color: colors.muted }}>اضافه‌کاری این ماه</p>
+                  <p className="ot-mono text-xl font-bold" style={{ color: colors.amber }}>{fmtHoursDecimal(monthTotals.overtime)} ساعت</p>
+                </div>
+              </div>
+
+              {monthDayKeys.length === 0 ? (
+                <p className="text-sm text-center py-8" style={{ color: colors.muted }}>برای این ماه هنوز داده‌ای ثبت نشده.</p>
+              ) : (
+                <div className="overflow-x-auto ot-scroll">
+                  <table className="w-full text-sm" style={{ borderCollapse: "collapse" }}>
+                    <thead>
+                      <tr style={{ borderBottom: `1px solid ${colors.border}` }}>
+                        <th className="text-right py-2 px-2 font-medium" style={{ color: colors.muted }}>تاریخ</th>
+                        <th className="text-right py-2 px-2 font-medium" style={{ color: colors.muted }}>تسک‌ها</th>
+                        <th className="text-right py-2 px-2 font-medium" style={{ color: colors.muted }}>کار</th>
+                        <th className="text-right py-2 px-2 font-medium" style={{ color: colors.muted }}>اضافه‌کاری</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {monthDayKeys.map((k) => {
+                        const day = dailyMap[k];
+                        const ot = Math.max(0, day.totalSec - standardHours * 3600);
+                        return (
+                          <tr key={k} style={{ borderBottom: `1px solid ${colors.border}` }}>
+                            <td className="py-2 px-2 whitespace-nowrap">
+                              <div style={{ color: colors.text }}>{weekdayFa(day.dateObj)}</div>
+                              <div className="ot-mono text-xs" style={{ color: colors.muted }}>{jDateLatin(day.dateObj)}</div>
+                            </td>
+                            <td className="py-2 px-2" style={{ color: colors.muted }}>{Array.from(day.tasks).join("، ")}</td>
+                            <td className="py-2 px-2 ot-mono" style={{ color: colors.text }}>{fmtHoursDecimal(day.totalSec)}</td>
+                            <td className="py-2 px-2 ot-mono font-semibold" style={{ color: ot > 0 ? colors.amber : colors.muted }}>
+                              {ot > 0 ? fmtHoursDecimal(ot) : "—"}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {toast && (
+        <div
+          style={{ background: colors.surface2, border: `1px solid ${colors.border}`, color: colors.text }}
+          className="fixed bottom-5 left-1/2 -translate-x-1/2 px-4 py-2 rounded-xl text-sm shadow-lg z-50"
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
